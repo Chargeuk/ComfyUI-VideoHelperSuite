@@ -16,6 +16,7 @@ import functools
 import shutil
 import tempfile
 import time
+from fractions import Fraction
 
 import folder_paths
 from .logger import logger
@@ -316,6 +317,7 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
     if not probe:
         raise RuntimeError("prefix_video requires ffprobe to inspect video streams")
     paths = prefix_paths + [tail_path]
+    probe_started = time.monotonic()
     info = []
     for path in paths:
         try:
@@ -324,29 +326,105 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
                                     capture_output=True, check=True, env=env)
             data = json.loads(result.stdout)
             video = next(x for x in data["streams"] if x["codec_type"] == "video" and not x.get("disposition", {}).get("attached_pic"))
-            duration = float(video.get("duration") or data["format"]["duration"])
-            if duration <= 0:
-                raise ValueError("invalid video duration")
-            info.append((video, any(x["codec_type"] == "audio" for x in data["streams"]), duration))
+            raw_duration = video.get("duration")
+            if raw_duration in (None, "", "N/A"):
+                raw_duration = data.get("format", {}).get("duration")
+            source_duration = float(raw_duration) if raw_duration not in (None, "", "N/A") else None
+            info.append([video, any(x["codec_type"] == "audio" for x in data["streams"]), None, source_duration])
         except (subprocess.CalledProcessError, KeyError, StopIteration, ValueError) as e:
             raise ValueError(f"Could not inspect video segment {path}: {e}") from e
-    # Matching codec headers, time bases and color metadata allow packet concatenation.
+
+    fps = Fraction(str(frame_rate)).limit_denominator(1000000)
     keys = ("index", "codec_name", "profile", "level", "width", "height", "pix_fmt", "sample_aspect_ratio",
             "r_frame_rate", "avg_frame_rate", "time_base", "extradata_hash", "color_range",
             "color_space", "color_transfer", "color_primaries", "field_order")
-    reference = tuple(info[-1][0].get(k) for k in keys)
-    compatible = bool(info[-1][0].get("extradata_hash")) and all(
-        tuple(v.get(k) for k in keys) == reference for v, _, _ in info)
-    any_audio = replacement_audio is not None or any(a for _, a, _ in info)
-    if compatible:
-        route = "video stream copy (no video re-encode)"
-    else:
-        mismatch = next((key for key in keys if any(v.get(key) != info[-1][0].get(key)
-                                                    for v, _, _ in info)), None)
-        route = "video re-encode (" + (f"mismatched {mismatch}" if mismatch else "codec headers unavailable") + ")"
+    tail = info[-1][0]
+    reasons = []
+    if not tail.get("extradata_hash"):
+        reasons.append(f"{tail_path!r}: codec headers unavailable (extradata_hash={tail.get('extradata_hash')!r})")
+    def square(video):
+        if video.get("sample_aspect_ratio") not in (None, "", "N/A", "1:1", "1/1"):
+            return False
+        dar = video.get("display_aspect_ratio")
+        if dar in (None, "", "N/A", "0:1"):
+            return True
+        try:
+            return Fraction(dar.replace(":", "/")) == Fraction(int(video["width"]), int(video["height"]))
+        except (ValueError, KeyError, ZeroDivisionError):
+            return False
+    for path, (video, _, _, _) in zip(paths[:-1], info[:-1]):
+        for key in keys:
+            a, b = video.get(key), tail.get(key)
+            if a == b or key == "avg_frame_rate":
+                continue
+            if key == "sample_aspect_ratio" and square(video) and square(tail):
+                logger.info(f"prefix_video: {path!r} {key}={a!r}, tail {tail_path!r}={b!r}: accepted square/unspecified SAR with no contradictory display aspect ratio")
+                continue
+            reasons.append(f"{path!r} {key}={a!r}, tail {tail_path!r}={b!r}")
+
+    # Packet scans are conditional: missing frame counts or differing reported averages
+    # need actual presentation timestamps to establish duration and detect gaps.
+    averages_differ = any(v.get("avg_frame_rate") != tail.get("avg_frame_rate") for v, _, _, _ in info)
+    for path, item in zip(paths, info):
+        video = item[0]
+        try:
+            try:
+                count = int(video.get("nb_frames") or 0)
+            except ValueError:
+                count = 0
+            try:
+                average = Fraction(video.get("avg_frame_rate") or "0")
+            except (ValueError, ZeroDivisionError):
+                average = Fraction(0)
+            time_base = Fraction(video["time_base"])
+            if count <= 0 or averages_differ or average != fps:
+                packets = subprocess.run([probe, "-v", "error", "-select_streams", str(video["index"]),
+                    "-show_packets", "-show_entries", "packet=pts", "-of", "json", path],
+                    capture_output=True, check=True, env=env)
+                stamps = sorted(int(packet["pts"]) for packet in json.loads(packets.stdout)["packets"])
+                count = len(stamps)
+                if not count:
+                    raise ValueError("no video packets")
+                # Compare every timestamp to the requested rational grid, allowing one
+                # time-base tick for quantization, including accumulated timing drift.
+                problem = None
+                if count < 3:
+                    problem = f"only {count} packets, fewer than 3 needed to establish cadence"
+                elif time_base <= 0:
+                    problem = f"invalid time_base={video.get('time_base')!r}"
+                else:
+                    for i, stamp in enumerate(stamps):
+                        observed = (stamp - stamps[0]) * time_base
+                        expected = Fraction(i, 1) / fps
+                        if abs(observed - expected) > time_base:
+                            problem = f"packet {i}: observed offset {observed}, expected {expected} seconds (PTS {stamp}, first PTS {stamps[0]})"
+                            break
+                if problem:
+                    reasons.append(f"{path!r} avg_frame_rate={video.get('avg_frame_rate')!r}, tail {tail_path!r}={tail.get('avg_frame_rate')!r}: {problem}; requested {fps}, time_base={video.get('time_base')!r}")
+                elif averages_differ or average != fps:
+                    logger.info(f"prefix_video: {path!r} avg_frame_rate={video.get('avg_frame_rate')!r}, tail {tail_path!r}={tail.get('avg_frame_rate')!r}: accepted {count} packet timestamps at {fps} within time_base={video.get('time_base')!r}")
+            item[2] = float(Fraction(count, 1) / fps)
+        except (ValueError, KeyError, ZeroDivisionError, subprocess.CalledProcessError) as e:
+            reasons.append(f"{path!r}: cannot establish video cadence/duration: {e}; avg_frame_rate={video.get('avg_frame_rate')!r}, tail {tail_path!r}={tail.get('avg_frame_rate')!r}")
+            item[2] = item[3]
+            if not item[2] or item[2] <= 0:
+                raise ValueError(f"Could not determine video duration for {path}") from e
+    compatible = not reasons
+    if not compatible:
+        # A normalized clip retains its source playback duration even when its
+        # frame rate differs; audio must follow that duration, not count/target fps.
+        for path, item in zip(paths, info):
+            if item[3] is not None and item[3] > 0:
+                item[2] = item[3]
+            else:
+                logger.info(f"prefix_video: {path!r} source duration unavailable; using packet-derived duration {item[2]:.9f}s")
+    any_audio = replacement_audio is not None or any(item[1] for item in info)
+    route = "video stream copy (no video re-encode)" if compatible else "video re-encode (" + "; ".join(reasons) + ")"
     logger.info(f"prefix_video: {route}; " +
                 ("replacement audio encoded separately" if replacement_audio else
                  "segment audio encoded separately" if any_audio else "no audio"))
+    probe_elapsed = time.monotonic() - probe_started
+    logger.info(f"prefix_video: probe/check {probe_elapsed:.2f}s")
     temp_paths = []
     try:
         fd, temp_output = tempfile.mkstemp(prefix=".vhs-prefix-", suffix="." + video_format["extension"],
@@ -361,8 +439,13 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
             temp_paths.append(concat_file)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("ffconcat version 1.0\n")
-                for path, (_, _, duration) in zip(paths, info):
+                for path, (video, _, duration, _) in zip(paths, info):
                     f.write("file '" + os.path.abspath(path).replace("'", "'\\''") + "'\n")
+                    # Audio pre-roll can make the container start earlier than video.
+                    # Anchor each segment to its own video start, not container start.
+                    video_start = video.get("start_time")
+                    if video_start is not None:
+                        f.write(f"inpoint {video_start}\n")
                     f.write(f"duration {duration:.9f}\n")
             args += ["-f", "concat", "-safe", "0", "-i", concat_file]
             if any_audio and replacement_audio is None:
@@ -396,7 +479,7 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
                            f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
                            f"apad,atrim=duration={duration:.9f},asetpts=PTS-STARTPTS[outa]")
         elif any_audio:
-            for i, (_, has_audio, duration) in enumerate(info):
+            for i, (_, has_audio, duration, _) in enumerate(info):
                 if has_audio:
                     filters.append(f"[{i + audio_offset}:a:0]aresample=48000,"
                                    f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
@@ -412,12 +495,17 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
             args += ["-map", "[outa]"] + video_format.get("audio_pass", ["-c:a", "libopus"])
         else:
             args += ["-an"]
+        join_started = time.monotonic()
         try:
             subprocess.run(args + [temp_output], input=replacement_audio[1] if replacement_audio else None,
                            capture_output=True, check=True, env=env)
         except subprocess.CalledProcessError as e:
             raise RuntimeError("prefix_video FFmpeg composition failed:\n" +
                                e.stderr.decode(*ENCODE_ARGS)) from e
+        join_elapsed = time.monotonic() - join_started
+        logger.info(f"prefix_video: {'stream-copy join' if compatible else 'normalized encode'} with "
+                    f"{'replacement audio' if replacement_audio else 'segment audio' if any_audio else 'no audio'} "
+                    f"(combined FFmpeg invocation) {join_elapsed:.2f}s")
         # Reserve the destination exclusively; replace only our own placeholder.
         reservation = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
         os.close(reservation)
@@ -428,6 +516,7 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
             raise
         logger.info(f"prefix_video: {'stream copy' if compatible else 'normalized encode'} "
                     f"{len(paths)} segments to {output_path} in {time.monotonic() - started:.2f}s")
+        return probe_elapsed, join_elapsed, 'stream-copy join' if compatible else 'normalized encode'
     finally:
         for path in temp_paths:
             if os.path.exists(path):
@@ -497,6 +586,7 @@ class VideoCombine:
         prefix_video=None,
         **kwargs
     ):
+        combine_started = time.monotonic()
         prefix_paths = resolve_prefix_video(prefix_video)
         if prefix_paths and replace_full_audio and audio is None:
             raise ValueError("replace_full_audio requires connected audio when prefix_video is set")
@@ -771,6 +861,7 @@ class VideoCombine:
                 in_args_len = args.index("-i") + 2 # The index after ["-i", "-"]
                 args = args[:in_args_len] + video_format['inputs_main_pass'] + args[in_args_len:]
 
+            segment_started = time.monotonic()
             if output_process is None:
                 if 'gifski_pass' in video_format:
                     format = 'image/gif'
@@ -778,6 +869,10 @@ class VideoCombine:
                     audio = None
                 else:
                     args += video_format['main_pass'] + bitrate_arg
+                    if (video_format.get("extension", "").lower() in ("mp4", "mkv", "webm", "mov")
+                            and not any(k in video_format for k in ("gifski_pass", "pre_pass", "inputs_main_pass"))):
+                        # Image tensors represent square pixels; match the normalization route.
+                        args += ["-vf", "setsar=1"]
                     merge_filter_args(args)
                     output_process = ffmpeg_process(args, video_format, video_metadata, file_path, env)
                 #Proceed to first yield
@@ -785,9 +880,12 @@ class VideoCombine:
                 if meta_batch is not None:
                     meta_batch.outputs[unique_id] = (counter, output_process)
 
+            feed_started = time.monotonic()
             for image in images:
                 pbar.update(1)
                 output_process.send(image)
+            feed_elapsed = time.monotonic() - feed_started
+            drain_started = time.monotonic()
             if meta_batch is not None:
                 requeue_workflow((meta_batch.unique_id, not meta_batch.has_closed_inputs))
             if meta_batch is None or meta_batch.has_closed_inputs:
@@ -806,9 +904,16 @@ class VideoCombine:
                 #TODO: Check if empty output breaks other custom nodes
                 return {"ui": {"unfinished_batch": [True]}, "result": ((save_output, []),)}
 
+            drain_elapsed = time.monotonic() - drain_started
+            segment_elapsed = time.monotonic() - segment_started
+            if prefix_paths:
+                logger.info(f"prefix_video: fresh segment FFmpeg wall {segment_elapsed:.2f}s; "
+                            f"frame preparation/feed {feed_elapsed:.2f}s and final drain {drain_elapsed:.2f}s "
+                            f"(feed overlaps encoding)")
             output_files.append(file_path)
 
 
+            tail_mux_elapsed = None
             audio_file_args = None
             if audio is not None and hasattr(audio, "ffmpeg_input_args"):
                 audio_file_args = audio.ffmpeg_input_args()
@@ -853,6 +958,7 @@ class VideoCombine:
                     audio_data = audio['waveform'].detach().to(device='cpu', dtype=torch.float32) \
                             .squeeze(0).transpose(0,1).numpy().tobytes()
                 merge_filter_args(mux_args, '-af')
+                mux_started = time.monotonic()
                 try:
                     res = subprocess.run(mux_args, input=audio_data,
                                          env=env, capture_output=True, check=True)
@@ -861,6 +967,9 @@ class VideoCombine:
                             + e.stderr.decode(*ENCODE_ARGS))
                 if res.stderr:
                     print(res.stderr.decode(*ENCODE_ARGS), end="", file=sys.stderr)
+                if prefix_paths:
+                    tail_mux_elapsed = time.monotonic() - mux_started
+                    logger.info(f"prefix_video: separate tail audio mux {tail_mux_elapsed:.2f}s")
                 output_files.append(output_file_with_audio_path)
                 #Return this file with audio to the webui.
                 #It will be muted unless opened or saved with right click
@@ -877,10 +986,18 @@ class VideoCombine:
                     replacement_audio = (audio_input, audio_data)
                 combined_file = f"{filename}_{counter:05}-combined.{video_format['extension']}"
                 combined_path = os.path.join(full_output_folder, combined_file)
-                compose_prefix_video(prefix_paths, output_files[-1], combined_path, video_format,
-                                     bitrate_arg, dimensions, frame_rate, env, replacement_audio)
+                probe_elapsed, join_elapsed, join_route = compose_prefix_video(
+                    prefix_paths, output_files[-1], combined_path, video_format,
+                    bitrate_arg, dimensions, frame_rate, env, replacement_audio)
                 output_files.append(combined_path)
                 file = combined_file
+                mux_summary = f"{tail_mux_elapsed:.2f}s" if tail_mux_elapsed is not None else "not used"
+                logger.info(f"prefix_video timing summary: fresh segment FFmpeg wall {segment_elapsed:.2f}s "
+                            f"(frame preparation/feed {feed_elapsed:.2f}s, drain {drain_elapsed:.2f}s; "
+                            f"feed overlaps encoding); separate tail audio mux {mux_summary}; "
+                            f"probe/check {probe_elapsed:.2f}s; {join_route} "
+                            f"with {'replacement audio' if replacement_audio else 'segment audio or no audio'} "
+                            f"{join_elapsed:.2f}s (combined invocation); total {time.monotonic() - combine_started:.2f}s")
         if extra_options.get('VHS_KeepIntermediate', True) == False:
             for intermediate in output_files[1:-1]:
                 if os.path.exists(intermediate):
