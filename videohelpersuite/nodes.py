@@ -13,6 +13,9 @@ from pathlib import Path
 from string import Template
 import itertools
 import functools
+import shutil
+import tempfile
+import time
 
 import folder_paths
 from .logger import logger
@@ -242,8 +245,157 @@ def to_pingpong(inp):
     for i in range(len(inp)-2,0,-1):
         yield inp[i]
 
+
+def resolve_prefix_video(value):
+    """VHS output includes a preview and possibly a silent intermediate."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], bool):
+        candidates = [p for p in value[1] if isinstance(p, str) and
+                      os.path.splitext(p)[1].lower() in (".mp4", ".mkv", ".webm", ".mov")]
+        if value[1] and not candidates:
+            raise ValueError("prefix_video VHS_FILENAMES contains no supported video")
+        return candidates[-1:] if candidates else []
+    if isinstance(value, str):
+        paths = [line for line in value.splitlines() if line.strip()]
+    elif isinstance(value, (list, tuple)):
+        paths = list(value)
+    else:
+        raise ValueError("prefix_video must be video paths or a VHS_FILENAMES output")
+    if any(not isinstance(p, str) or not os.path.isfile(p) for p in paths):
+        raise ValueError("Each prefix_video path must be an existing video file")
+    return paths
+
+
+def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bitrate_arg,
+                         dimensions, frame_rate, env, replacement_audio=None):
+    started = time.monotonic()
+    probe = shutil.which("ffprobe", path=env.get("PATH"))
+    if not probe:
+        sibling = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe")
+        probe = sibling if os.path.isfile(sibling) else None
+    if not probe:
+        raise RuntimeError("prefix_video requires ffprobe to inspect video streams")
+    paths = prefix_paths + [tail_path]
+    info = []
+    for path in paths:
+        try:
+            result = subprocess.run([probe, "-v", "error", "-show_streams", "-show_format",
+                                     "-show_data_hash", "sha256", "-of", "json", path],
+                                    capture_output=True, check=True, env=env)
+            data = json.loads(result.stdout)
+            video = next(x for x in data["streams"] if x["codec_type"] == "video" and not x.get("disposition", {}).get("attached_pic"))
+            duration = float(video.get("duration") or data["format"]["duration"])
+            if duration <= 0:
+                raise ValueError("invalid video duration")
+            info.append((video, any(x["codec_type"] == "audio" for x in data["streams"]), duration))
+        except (subprocess.CalledProcessError, KeyError, StopIteration, ValueError) as e:
+            raise ValueError(f"Could not inspect video segment {path}: {e}") from e
+    # Matching codec headers, time bases and color metadata allow packet concatenation.
+    keys = ("index", "codec_name", "profile", "level", "width", "height", "pix_fmt", "sample_aspect_ratio",
+            "r_frame_rate", "avg_frame_rate", "time_base", "extradata_hash", "color_range",
+            "color_space", "color_transfer", "color_primaries", "field_order")
+    reference = tuple(info[-1][0].get(k) for k in keys)
+    compatible = bool(info[-1][0].get("extradata_hash")) and all(
+        tuple(v.get(k) for k in keys) == reference for v, _, _ in info)
+    any_audio = replacement_audio is not None or any(a for _, a, _ in info)
+    if compatible:
+        route = "video stream copy (no video re-encode)"
+    else:
+        mismatch = next((key for key in keys if any(v.get(key) != info[-1][0].get(key)
+                                                    for v, _, _ in info)), None)
+        route = "video re-encode (" + (f"mismatched {mismatch}" if mismatch else "codec headers unavailable") + ")"
+    logger.info(f"prefix_video: {route}; " +
+                ("replacement audio encoded separately" if replacement_audio else
+                 "segment audio encoded separately" if any_audio else "no audio"))
+    temp_paths = []
+    try:
+        fd, temp_output = tempfile.mkstemp(prefix=".vhs-prefix-", suffix="." + video_format["extension"],
+                                           dir=os.path.dirname(output_path))
+        os.close(fd)
+        temp_paths.append(temp_output)
+        args = [ffmpeg_path, "-v", "error", "-y"]
+        filters = []
+        if compatible:
+            fd, concat_file = tempfile.mkstemp(prefix=".vhs-prefix-", suffix=".txt",
+                                               dir=os.path.dirname(output_path), text=True)
+            temp_paths.append(concat_file)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("ffconcat version 1.0\n")
+                for path, (_, _, duration) in zip(paths, info):
+                    f.write("file '" + os.path.abspath(path).replace("'", "'\\''") + "'\n")
+                    f.write(f"duration {duration:.9f}\n")
+            args += ["-f", "concat", "-safe", "0", "-i", concat_file]
+            if any_audio and replacement_audio is None:
+                for path in paths:
+                    args += ["-i", path]
+            video_map = ["-map", "0:V:0", "-c:v", "copy"]
+            audio_offset = 1
+        else:
+            for path in paths:
+                args += ["-i", path]
+            for i in range(len(paths)):
+                filters.append(f"[{i}:V:0]setpts=PTS-STARTPTS,scale={dimensions[0]}:{dimensions[1]},"
+                               f"setsar=1,fps={frame_rate}[v{i}]")
+            # The temporary output is already exclusively created by this job.
+            main_pass = [arg for arg in video_format["main_pass"] if arg != "-n"]
+            preset_filters = []
+            while "-vf" in main_pass:
+                index = main_pass.index("-vf")
+                preset_filters.append(main_pass[index + 1])
+                del main_pass[index:index + 2]
+            filters.append("".join(f"[v{i}]" for i in range(len(paths))) +
+                           f"concat=n={len(paths)}:v=1:a=0" +
+                           ("," + ",".join(preset_filters) if preset_filters else "") + "[outv]")
+            video_map = ["-map", "[outv]"] + main_pass + bitrate_arg
+            audio_offset = 0
+        if replacement_audio is not None:
+            replacement_index = 1 if compatible else len(paths)
+            args += replacement_audio[0]
+            duration = sum(item[2] for item in info)
+            filters.append(f"[{replacement_index}:a:0]aresample=48000,"
+                           f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                           f"apad,atrim=duration={duration:.9f},asetpts=PTS-STARTPTS[outa]")
+        elif any_audio:
+            for i, (_, has_audio, duration) in enumerate(info):
+                if has_audio:
+                    filters.append(f"[{i + audio_offset}:a:0]aresample=48000,"
+                                   f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                                   f"apad,atrim=duration={duration:.9f},asetpts=PTS-STARTPTS[a{i}]")
+                else:
+                    filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={duration:.9f}[a{i}]")
+            filters.append("".join(f"[a{i}]" for i in range(len(paths))) +
+                           f"concat=n={len(paths)}:v=0:a=1[outa]")
+        if filters:
+            args += ["-filter_complex", ";".join(filters)]
+        args += video_map
+        if any_audio:
+            args += ["-map", "[outa]"] + video_format.get("audio_pass", ["-c:a", "libopus"])
+        else:
+            args += ["-an"]
+        try:
+            subprocess.run(args + [temp_output], input=replacement_audio[1] if replacement_audio else None,
+                           capture_output=True, check=True, env=env)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError("prefix_video FFmpeg composition failed:\n" +
+                               e.stderr.decode(*ENCODE_ARGS)) from e
+        # Reserve the destination exclusively; replace only our own placeholder.
+        reservation = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        os.close(reservation)
+        try:
+            os.replace(temp_output, output_path)
+        except Exception:
+            os.remove(output_path)
+            raise
+        logger.info(f"prefix_video: {'stream copy' if compatible else 'normalized encode'} "
+                    f"{len(paths)} segments to {output_path} in {time.monotonic() - started:.2f}s")
+    finally:
+        for path in temp_paths:
+            if os.path.exists(path):
+                os.remove(path)
+
 class VideoCombine:
-    VTS_AUDIO_WIDGETS_LAST = ("disk_image_workers",)
+    VTS_AUDIO_WIDGETS_LAST = ("disk_image_workers", "replace_full_audio", "prefix_video")
 
     @classmethod
     def INPUT_TYPES(s):
@@ -267,6 +419,8 @@ class VideoCombine:
                 "meta_batch": ("VHS_BatchManager",),
                 "vae": ("VAE",),
                 "disk_image_workers": ("INT", {"default": 2, "min": 1, "step": 1, "tooltip": "Number of workers used to read DiskImage frames."}),
+                "replace_full_audio": ("BOOLEAN", {"default": False, "tooltip": "Use connected audio across the entire prefixed video."}),
+                "prefix_video": ("VHS_FILENAMES,STRING", {"default": "", "multiline": True}),
             },
             "hidden": ContainsAll({
                 "prompt": "PROMPT",
@@ -300,8 +454,15 @@ class VideoCombine:
         meta_batch=None,
         vae=None,
         disk_image_workers=2,
+        replace_full_audio=False,
+        prefix_video=None,
         **kwargs
     ):
+        prefix_paths = resolve_prefix_video(prefix_video)
+        if prefix_paths and replace_full_audio and audio is None:
+            raise ValueError("replace_full_audio requires connected audio when prefix_video is set")
+        if prefix_paths and not format.startswith("video/"):
+            raise ValueError("prefix_video requires a supported FFmpeg video container format")
         if latents is not None:
             images = latents
         if images is None:
@@ -480,6 +641,8 @@ class VideoCombine:
             has_alpha = first_image.shape[-1] == 4
             kwargs["has_alpha"] = has_alpha
             video_format = apply_format_widgets(format_ext, kwargs)
+            if prefix_paths and (video_format.get("extension", "").lower() not in ("mp4", "mkv", "webm", "mov") or any(k in video_format for k in ("gifski_pass", "pre_pass", "inputs_main_pass"))):
+                raise ValueError("prefix_video requires a supported FFmpeg video container preset")
             dim_alignment = video_format.get("dim_alignment", 2)
             if (first_image.shape[1] % dim_alignment) or (first_image.shape[0] % dim_alignment):
                 #output frames must be padded
@@ -619,7 +782,7 @@ class VideoCombine:
                     a_waveform = audio['waveform']
                 except:
                     pass
-            if a_waveform is not None:
+            if a_waveform is not None and not (prefix_paths and replace_full_audio):
                 # Create audio file if input was provided
                 output_file_with_audio = f"{filename}_{counter:05}-audio.{video_format['extension']}"
                 output_file_with_audio_path = os.path.join(full_output_folder, output_file_with_audio)
@@ -663,6 +826,22 @@ class VideoCombine:
                 #Return this file with audio to the webui.
                 #It will be muted unless opened or saved with right click
                 file = output_file_with_audio
+            if prefix_paths:
+                replacement_audio = None
+                if replace_full_audio:
+                    if a_waveform is None or a_waveform.size(0) != 1 or a_waveform.size(2) == 0:
+                        raise ValueError("replace_full_audio requires one nonempty connected audio clip")
+                    audio_input = audio_file_args or ["-ar", str(audio["sample_rate"]), "-ac",
+                                                      str(a_waveform.size(1)), "-f", "f32le", "-i", "-"]
+                    audio_data = None if audio_file_args else a_waveform.detach().to(
+                        device="cpu", dtype=torch.float32).squeeze(0).transpose(0, 1).numpy().tobytes()
+                    replacement_audio = (audio_input, audio_data)
+                combined_file = f"{filename}_{counter:05}-combined.{video_format['extension']}"
+                combined_path = os.path.join(full_output_folder, combined_file)
+                compose_prefix_video(prefix_paths, output_files[-1], combined_path, video_format,
+                                     bitrate_arg, dimensions, frame_rate, env, replacement_audio)
+                output_files.append(combined_path)
+                file = combined_file
         if extra_options.get('VHS_KeepIntermediate', True) == False:
             for intermediate in output_files[1:-1]:
                 if os.path.exists(intermediate):

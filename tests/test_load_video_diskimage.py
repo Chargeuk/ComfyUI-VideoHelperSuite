@@ -283,13 +283,13 @@ if __name__ == "__main__":
 
 
 class VideoCombineDiskImageTests(unittest.TestCase):
-    def test_schema_keeps_existing_inputs_and_adds_unbounded_workers_last(self):
+    def test_schema_keeps_existing_inputs_and_orders_prefix_controls_last(self):
         from videohelpersuite import nodes
 
         inputs = nodes.VideoCombine.INPUT_TYPES()
         optional = list(inputs["optional"])
         self.assertEqual(optional[:3], ["audio", "meta_batch", "vae"])
-        self.assertEqual(optional[-1], "disk_image_workers")
+        self.assertEqual(optional[-3:], ["disk_image_workers", "replace_full_audio", "prefix_video"])
         workers = inputs["optional"]["disk_image_workers"]
         self.assertEqual(workers[0], "INT")
         self.assertEqual({key: workers[1][key] for key in ("default", "min", "step")},
