@@ -246,25 +246,64 @@ def to_pingpong(inp):
         yield inp[i]
 
 
+def _prefix_entry_description(path):
+    # Do not print arbitrary objects that may contain unrelated workflow data.
+    if isinstance(path, str) or path is None or type(path) in (int, float, bool):
+        return repr(path)
+    return f"<{type(path).__name__}>"
+
+
+def _check_prefix_file(path, index, source):
+    label = f"prefix_video {source} entry {index} ({_prefix_entry_description(path)})"
+    if not isinstance(path, str):
+        raise ValueError(f"{label}: expected a string path, got {type(path).__name__}")
+    if os.path.isfile(path):
+        return
+    if os.path.isdir(path):
+        reason = "is a directory, not a file"
+    elif os.path.lexists(path):
+        reason = "is not a regular file or is inaccessible"
+    else:
+        reason = "does not exist or is inaccessible"
+    location = ""
+    if not os.path.isabs(path):
+        try:
+            location = f"; resolved relative to {os.getcwd()!r} as {os.path.abspath(path)!r}"
+        except OSError:
+            location = "; current working directory is unavailable for this relative path"
+    raise ValueError(f"{label}: {reason}{location}")
+
+
 def resolve_prefix_video(value):
     """VHS output includes a preview and possibly a silent intermediate."""
     if value is None or value == "":
         return []
     if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], bool):
-        candidates = [p for p in value[1] if isinstance(p, str) and
-                      os.path.splitext(p)[1].lower() in (".mp4", ".mkv", ".webm", ".mov")]
+        candidates = []
+        first = None
+        has_first = False
+        for index, path in enumerate(value[1], 1):
+            if not has_first:
+                first, has_first = path, True
+            if isinstance(path, str) and os.path.splitext(path)[1].lower() in (".mp4", ".mkv", ".webm", ".mov"):
+                candidates.append((index, path))
         if value[1] and not candidates:
-            raise ValueError("prefix_video VHS_FILENAMES contains no supported video")
-        return candidates[-1:] if candidates else []
+            entry = f" entry 1 ({_prefix_entry_description(first)})" if has_first else ""
+            raise ValueError(f"prefix_video VHS_FILENAMES{entry}: no supported video in output")
+        if not candidates:
+            return []
+        index, path = candidates[-1]
+        _check_prefix_file(path, index, "VHS_FILENAMES")
+        return [path]
     if isinstance(value, str):
-        paths = [line for line in value.splitlines() if line.strip()]
+        entries = [(i, line) for i, line in enumerate(value.splitlines(), 1) if line.strip()]
     elif isinstance(value, (list, tuple)):
-        paths = list(value)
+        entries = list(enumerate(value, 1))
     else:
-        raise ValueError("prefix_video must be video paths or a VHS_FILENAMES output")
-    if any(not isinstance(p, str) or not os.path.isfile(p) for p in paths):
-        raise ValueError("Each prefix_video path must be an existing video file")
-    return paths
+        raise ValueError(f"prefix_video must be video paths or a VHS_FILENAMES output; got {type(value).__name__}")
+    for index, path in entries:
+        _check_prefix_file(path, index, "path")
+    return [path for _, path in entries]
 
 
 def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bitrate_arg,
