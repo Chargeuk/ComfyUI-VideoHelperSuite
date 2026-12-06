@@ -16,6 +16,8 @@ import functools
 import shutil
 import tempfile
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
 import folder_paths
@@ -134,57 +136,59 @@ def tensor_to_shorts(tensor):
 def tensor_to_bytes(tensor):
     return tensor_to_int(tensor, 8).astype(np.uint8)
 
-def ffmpeg_process(args, video_format, video_metadata, file_path, env):
+def ffmpeg_process(args, video_format, video_metadata, file_path, env, fail_on_error=False):
 
     res = None
     frame_data = yield
     total_frames_output = 0
     if video_format.get('save_metadata', 'False') != 'False':
         os.makedirs(folder_paths.get_temp_directory(), exist_ok=True)
-        metadata_path = os.path.join(folder_paths.get_temp_directory(), "metadata.txt")
-        #metadata from file should  escape = ; # \ and newline
-        def escape_ffmpeg_metadata(key, value):
-            value = str(value)
-            value = value.replace("\\","\\\\")
-            value = value.replace(";","\\;")
-            value = value.replace("#","\\#")
-            value = value.replace("=","\\=")
-            value = value.replace("\n","\\\n")
-            return f"{key}={value}"
+        # Concurrent background and synchronous jobs need independent metadata files.
+        with tempfile.TemporaryDirectory(prefix="vhs-metadata-", dir=folder_paths.get_temp_directory()) as metadata_dir:
+            metadata_path = os.path.join(metadata_dir, "metadata.txt")
+            #metadata from file should  escape = ; # \ and newline
+            def escape_ffmpeg_metadata(key, value):
+                value = str(value)
+                value = value.replace("\\","\\\\")
+                value = value.replace(";","\\;")
+                value = value.replace("#","\\#")
+                value = value.replace("=","\\=")
+                value = value.replace("\n","\\\n")
+                return f"{key}={value}"
 
-        with open(metadata_path, "w") as f:
-            f.write(";FFMETADATA1\n")
-            if "prompt" in video_metadata:
-                f.write(escape_ffmpeg_metadata("prompt", json.dumps(video_metadata["prompt"])) + "\n")
-            if "workflow" in video_metadata:
-                f.write(escape_ffmpeg_metadata("workflow", json.dumps(video_metadata["workflow"])) + "\n")
-            for k, v in video_metadata.items():
-                if k not in ["prompt", "workflow"]:
-                    f.write(escape_ffmpeg_metadata(k, json.dumps(v)) + "\n")
+            with open(metadata_path, "w") as f:
+                f.write(";FFMETADATA1\n")
+                if "prompt" in video_metadata:
+                    f.write(escape_ffmpeg_metadata("prompt", json.dumps(video_metadata["prompt"])) + "\n")
+                if "workflow" in video_metadata:
+                    f.write(escape_ffmpeg_metadata("workflow", json.dumps(video_metadata["workflow"])) + "\n")
+                for k, v in video_metadata.items():
+                    if k not in ["prompt", "workflow"]:
+                        f.write(escape_ffmpeg_metadata(k, json.dumps(v)) + "\n")
 
-        m_args = args[:1] + ["-i", metadata_path] + args[1:] + ["-metadata", "creation_time=now", "-movflags", "use_metadata_tags"]
-        with subprocess.Popen(m_args + [file_path], stderr=subprocess.PIPE,
-                              stdin=subprocess.PIPE, env=env) as proc:
-            try:
-                while frame_data is not None:
-                    proc.stdin.write(frame_data)
-                    #TODO: skip flush for increased speed
-                    frame_data = yield
-                    total_frames_output+=1
-                proc.stdin.flush()
-                proc.stdin.close()
-                res = proc.stderr.read()
-            except BrokenPipeError as e:
-                err = proc.stderr.read()
-                #Check if output file exists. If it does, the re-execution
-                #will also fail. This obscures the cause of the error
-                #and seems to never occur concurrent to the metadata issue
-                if os.path.exists(file_path):
-                    raise Exception("An error occurred in the ffmpeg subprocess:\n" \
-                            + err.decode(*ENCODE_ARGS))
-                #Res was not set
-                print(err.decode(*ENCODE_ARGS), end="", file=sys.stderr)
-                logger.warn("An error occurred when saving with metadata")
+            m_args = args[:1] + ["-i", metadata_path] + args[1:] + ["-metadata", "creation_time=now", "-movflags", "use_metadata_tags"]
+            with subprocess.Popen(m_args + [file_path], stderr=subprocess.PIPE,
+                                  stdin=subprocess.PIPE, env=env) as proc:
+                try:
+                    while frame_data is not None:
+                        proc.stdin.write(frame_data)
+                        #TODO: skip flush for increased speed
+                        frame_data = yield
+                        total_frames_output+=1
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    res = proc.stderr.read()
+                except BrokenPipeError as e:
+                    err = proc.stderr.read()
+                    #Check if output file exists. If it does, the re-execution
+                    #will also fail. This obscures the cause of the error
+                    #and seems to never occur concurrent to the metadata issue
+                    if os.path.exists(file_path):
+                        raise Exception("An error occurred in the ffmpeg subprocess:\n" \
+                                + err.decode(*ENCODE_ARGS))
+                    #Res was not set
+                    print(err.decode(*ENCODE_ARGS), end="", file=sys.stderr)
+                    logger.warn("An error occurred when saving with metadata")
     if res != b'':
         with subprocess.Popen(args + [file_path], stderr=subprocess.PIPE,
                               stdin=subprocess.PIPE, env=env) as proc:
@@ -200,6 +204,10 @@ def ffmpeg_process(args, video_format, video_metadata, file_path, env):
                 res = proc.stderr.read()
                 raise Exception("An error occurred in the ffmpeg subprocess:\n" \
                         + res.decode(*ENCODE_ARGS))
+    # Existing synchronous behavior is preserved; background jobs must report failures.
+    if fail_on_error and proc.returncode != 0:
+        raise RuntimeError("FFmpeg exited with status " + str(proc.returncode) + ": "
+                           + res.decode(*ENCODE_ARGS))
     yield total_frames_output
     if len(res) > 0:
         print(res.decode(*ENCODE_ARGS), end="", file=sys.stderr)
@@ -275,6 +283,10 @@ def _check_prefix_file(path, index, source):
     raise ValueError(f"{label}: {reason}{location}")
 
 
+def _prefix_string_entries(value):
+    return [(i, line) for i, line in enumerate(value.splitlines(), 1) if line.strip()]
+
+
 def resolve_prefix_video(value):
     """VHS output includes a preview and possibly a silent intermediate."""
     if value is None or value == "":
@@ -297,7 +309,7 @@ def resolve_prefix_video(value):
         _check_prefix_file(path, index, "VHS_FILENAMES")
         return [path]
     if isinstance(value, str):
-        entries = [(i, line) for i, line in enumerate(value.splitlines(), 1) if line.strip()]
+        entries = _prefix_string_entries(value)
     elif isinstance(value, (list, tuple)):
         entries = list(enumerate(value, 1))
     else:
@@ -522,8 +534,27 @@ def compose_prefix_video(prefix_paths, tail_path, output_path, video_format, bit
             if os.path.exists(path):
                 os.remove(path)
 
+# One worker preserves dependencies between successive loop outputs.
+_background_encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VHS-encode")
+_combine_lock = threading.RLock()
+
+
+def _reserve_video_number(folder, filename):
+    matcher = re.compile(f"{re.escape(filename)}_(\\d+)\\D*\\..+", re.IGNORECASE)
+    while True:
+        counter = max((int(m.group(1)) for name in os.listdir(folder)
+                       if (m := matcher.fullmatch(name))), default=0) + 1
+        marker = os.path.join(folder, f"{filename}_{counter:05}.vhs-reserved")
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            return counter, marker
+        except FileExistsError:
+            continue
+
+
 class VideoCombine:
-    VTS_AUDIO_WIDGETS_LAST = ("disk_image_workers", "replace_full_audio", "prefix_video")
+    VTS_AUDIO_WIDGETS_LAST = ("disk_image_workers", "replace_full_audio", "prefix_video", "background_encode")
 
     @classmethod
     def INPUT_TYPES(s):
@@ -549,11 +580,13 @@ class VideoCombine:
                 "disk_image_workers": ("INT", {"default": 2, "min": 1, "step": 1, "tooltip": "Number of workers used to read DiskImage frames."}),
                 "replace_full_audio": ("BOOLEAN", {"default": False, "tooltip": "Use connected audio across the entire prefixed video."}),
                 "prefix_video": ("VHS_FILENAMES,STRING", {"default": "", "multiline": True}),
+                "background_encode": ("BOOLEAN", {"default": False, "tooltip": "Return filenames immediately and encode in the background."}),
             },
             "hidden": ContainsAll({
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
-                "unique_id": "UNIQUE_ID"
+                "unique_id": "UNIQUE_ID",
+                "dynprompt": "DYNPROMPT"
             }),
         }
 
@@ -584,7 +617,121 @@ class VideoCombine:
         disk_image_workers=2,
         replace_full_audio=False,
         prefix_video=None,
+        background_encode=False,
+        dynprompt=None,
         **kwargs
+    ):
+        args = dict(frame_rate=frame_rate, loop_count=loop_count, images=images, latents=latents,
+                    filename_prefix=filename_prefix, format=format, pingpong=pingpong,
+                    save_output=save_output, prompt=prompt, extra_pnginfo=extra_pnginfo,
+                    audio=audio, unique_id=unique_id, manual_format_widgets=manual_format_widgets,
+                    meta_batch=meta_batch, vae=vae, disk_image_workers=disk_image_workers,
+                    replace_full_audio=replace_full_audio, prefix_video=prefix_video, **kwargs)
+        if images is None and latents is None:
+            return ((save_output, []),)
+        if latents is None and isinstance(images, torch.Tensor) and images.size(0) == 0:
+            return ((save_output, []),)
+        if background_encode and (meta_batch is not None or vae is not None or latents is not None):
+            raise ValueError("background_encode does not support meta batches or latent/VAE input")
+        if background_encode and not format.startswith("video/"):
+            raise ValueError("background_encode requires an FFmpeg video container format")
+
+        output_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
+        folder, filename, _, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, output_dir)
+        # Meta batches retain their existing streaming lifecycle; lock allocation for their first chunk.
+        if meta_batch is not None:
+            with _combine_lock:
+                return self._combine_video(**args)
+        with _combine_lock:
+            counter, marker = _reserve_video_number(folder, filename)
+        args['_reserved_counter'] = counter
+        args['_reserved_output'] = (folder, filename, subfolder)
+        if not background_encode:
+            try:
+                return self._combine_video(**args)
+            finally:
+                os.unlink(marker)
+
+        try:
+            options = dict(kwargs)
+            if manual_format_widgets is not None:
+                options.update(manual_format_widgets)
+            # Preset output extensions do not depend on frame data for supported containers.
+            options['has_alpha'] = False
+            video_format = apply_format_widgets(format.split('/', 1)[1], options)
+            extension = video_format.get('extension', '').lower()
+            if extension not in ('mp4', 'mkv', 'webm', 'mov') or any(
+                    key in video_format for key in ('gifski_pass', 'pre_pass', 'inputs_main_pass')):
+                raise ValueError("background_encode requires a standard FFmpeg video container preset")
+            if isinstance(prefix_video, tuple) and len(prefix_video) == 2 and isinstance(prefix_video[0], bool):
+                has_prefix = bool(prefix_video[1])
+            elif isinstance(prefix_video, str):
+                has_prefix = bool(_prefix_string_entries(prefix_video))
+            else:
+                has_prefix = bool(prefix_video)
+            if has_prefix and replace_full_audio and audio is None:
+                raise ValueError("replace_full_audio requires connected audio when prefix_video is set")
+            if audio is not None and hasattr(audio, 'ffmpeg_input_args') and audio.ffmpeg_input_args() is None:
+                audio = audio.materialize(device='cpu')
+                args['audio'] = audio
+            try:
+                waveform = audio['waveform'] if audio is not None else None
+            except (KeyError, TypeError):
+                waveform = None
+            stem = f"{filename}_{counter:05}"
+            paths = [os.path.join(folder, stem + '.webp'), os.path.join(folder, stem + '.' + extension)]
+            if waveform is not None and not (has_prefix and replace_full_audio):
+                paths.append(os.path.join(folder, stem + '-audio.' + extension))
+            if has_prefix:
+                paths.append(os.path.join(folder, stem + '-combined.' + extension))
+
+            from server import PromptServer
+            from comfy_execution.utils import get_executing_context
+            server = PromptServer.instance
+            context = get_executing_context()
+            node_id = context.node_id if context else unique_id
+            display_id = dynprompt.get_display_node_id(node_id) if dynprompt is not None else unique_id
+            client_id = server.client_id
+            prompt_id = context.prompt_id if context else None
+            stage = tempfile.mkdtemp(prefix='.vhs-encode-', dir=folder)
+            args['_staging_folder'] = stage
+
+            def encode():
+                try:
+                    result = self._combine_video(**args)
+                    produced = result['result'][0][1]
+                    actual = [os.path.join(folder, os.path.basename(path)) for path in produced]
+                    if actual != paths:
+                        raise RuntimeError("Background encoder produced unexpected output filenames")
+                    for source, dest in zip(produced, actual):
+                        if os.path.exists(source):
+                            os.replace(source, dest)
+                    preview = result['ui']['gifs'][0]
+                    preview['fullpath'] = actual[-1]
+                    preview['subfolder'] = subfolder
+                    if client_id is not None:
+                        server.send_sync('VHS_background_encode', {'node': display_id, 'prompt_id': prompt_id,
+                                         'preview': preview}, client_id)
+                except Exception as exc:
+                    logger.exception("Background video encoding failed")
+                    if client_id is not None:
+                        server.send_sync('VHS_background_encode', {'node': display_id, 'prompt_id': prompt_id,
+                                         'error': str(exc)}, client_id)
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    os.unlink(marker)
+            _background_encoder.submit(encode)
+            return {'ui': {}, 'result': ((save_output, paths),)}
+        except Exception:
+            os.unlink(marker)
+            raise
+
+    def _combine_video(
+        self, frame_rate, loop_count, images=None, latents=None, filename_prefix="AnimateDiff",
+        format="image/gif", pingpong=False, save_output=True, prompt=None, extra_pnginfo=None,
+        audio=None, unique_id=None, manual_format_widgets=None, meta_batch=None, vae=None,
+        disk_image_workers=2, replace_full_audio=False, prefix_video=None,
+        _reserved_counter=None, _staging_folder=None, _reserved_output=None, **kwargs
     ):
         combine_started = time.monotonic()
         prefix_paths = resolve_prefix_video(prefix_video)
@@ -606,6 +753,9 @@ class VideoCombine:
             return ((save_output, []),)
         num_frames = len(images)
         pbar = ProgressBar(num_frames)
+        if _staging_folder is not None:
+            # The global hook belongs to the currently executing prompt, not this worker.
+            pbar.hook = None
         if vae is not None:
             downscale_ratio = getattr(vae, "downscale_ratio", 8)
             width = images.size(-1)*downscale_ratio
@@ -644,13 +794,18 @@ class VideoCombine:
             if save_output
             else folder_paths.get_temp_directory()
         )
-        (
-            full_output_folder,
-            filename,
-            _,
-            subfolder,
-            _,
-        ) = folder_paths.get_save_image_path(filename_prefix, output_dir)
+        if _reserved_output is None:
+            (
+                full_output_folder,
+                filename,
+                _,
+                subfolder,
+                _,
+            ) = folder_paths.get_save_image_path(filename_prefix, output_dir)
+        else:
+            full_output_folder, filename, subfolder = _reserved_output
+        if _staging_folder is not None:
+            full_output_folder = _staging_folder
         output_files = []
 
         metadata = PngInfo()
@@ -667,7 +822,9 @@ class VideoCombine:
             extra_options = {}
         metadata.add_text("CreationTime", datetime.datetime.now().isoformat(" ")[:19])
 
-        if meta_batch is not None and unique_id in meta_batch.outputs:
+        if _reserved_counter is not None:
+            counter, output_process = _reserved_counter, None
+        elif meta_batch is not None and unique_id in meta_batch.outputs:
             (counter, output_process) = meta_batch.outputs[unique_id]
         else:
             # comfy counter workaround
@@ -874,7 +1031,8 @@ class VideoCombine:
                         # Image tensors represent square pixels; match the normalization route.
                         args += ["-vf", "setsar=1"]
                     merge_filter_args(args)
-                    output_process = ffmpeg_process(args, video_format, video_metadata, file_path, env)
+                    output_process = ffmpeg_process(args, video_format, video_metadata, file_path, env,
+                                                    fail_on_error=_staging_folder is not None)
                 #Proceed to first yield
                 output_process.send(None)
                 if meta_batch is not None:

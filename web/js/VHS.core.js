@@ -2567,3 +2567,14 @@ api.addEventListener('b_preview', async (e) => {
     previewImagesDict[id][index] = await window.createImageBitmap(e.detail.slice(24))
     return false
 }, true);
+
+// Background jobs finish after the normal ComfyUI executed event has been sent.
+api.addEventListener('VHS_background_encode', ({ detail }) => {
+    const node = getNodeById(detail.node)
+    if (detail.error) {
+        console.error('Video Combine background encoding failed:', detail.error)
+        window.alert(`Video Combine background encoding failed: ${detail.error}`)
+    } else if (node && detail.preview) {
+        node.updateParameters(detail.preview, true)
+    }
+});
