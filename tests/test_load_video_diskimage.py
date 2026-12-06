@@ -280,3 +280,59 @@ class LoadVideoDiskImageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VideoCombineDiskImageTests(unittest.TestCase):
+    def test_schema_keeps_existing_inputs_and_adds_unbounded_workers_last(self):
+        from videohelpersuite import nodes
+
+        inputs = nodes.VideoCombine.INPUT_TYPES()
+        optional = list(inputs["optional"])
+        self.assertEqual(optional[:3], ["audio", "meta_batch", "vae"])
+        self.assertEqual(optional[-1], "disk_image_workers")
+        workers = inputs["optional"]["disk_image_workers"]
+        self.assertEqual(workers[0], "INT")
+        self.assertEqual({key: workers[1][key] for key in ("default", "min", "step")},
+                         {"default": 2, "min": 1, "step": 1})
+        self.assertNotIn("max", workers[1])
+
+    def test_disk_workers_are_per_run_and_keep_frame_order(self):
+        import sys
+        import tempfile
+        from PIL import Image
+        from videohelpersuite import nodes
+
+        class DiskImage:
+            prefetch_count = 99
+
+            def __init__(self):
+                self.calls = []
+                self.frames = [torch.full((8, 8, 3), value) for value in (0., .5, 1.)]
+
+            def __len__(self):
+                return len(self.frames)
+
+            def iter_with_prefetch(self, prefetch_count=None):
+                self.calls.append(prefetch_count)
+                return iter(self.frames)
+
+            def __getitem__(self, index):
+                raise AssertionError("DiskImage must use the prefetch iterator")
+
+        disk = DiskImage()
+        with tempfile.TemporaryDirectory() as directory,              mock.patch.dict(sys.modules, {"vtsUtils": SimpleNamespace(DiskImage=DiskImage)}),              mock.patch.object(nodes.folder_paths, "get_output_directory", return_value=directory),              mock.patch.object(nodes.folder_paths, "get_save_image_path",
+                               return_value=(directory, "frames", 1, "", "frames")):
+            for worker in (None, 1, 3, 4097):
+                kwargs = {} if worker is None else {"disk_image_workers": worker}
+                result = nodes.VideoCombine().combine_video(
+                    images=disk, frame_rate=8, loop_count=0, filename_prefix="frames",
+                    format="image/gif", save_output=True, **kwargs)
+                path = next(path for path in result["result"][0][1] if path.endswith(".gif"))
+                with Image.open(path) as gif:
+                    levels = []
+                    for index in range(gif.n_frames):
+                        gif.seek(index)
+                        levels.append(gif.convert("RGB").getpixel((0, 0))[0])
+                self.assertEqual(levels, [0, 128, 255])
+        self.assertEqual(disk.calls, [2, 1, 3, 4097])
+        self.assertEqual(disk.prefetch_count, 99)

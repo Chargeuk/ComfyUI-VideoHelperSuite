@@ -243,6 +243,8 @@ def to_pingpong(inp):
         yield inp[i]
 
 class VideoCombine:
+    VTS_AUDIO_WIDGETS_LAST = ("disk_image_workers",)
+
     @classmethod
     def INPUT_TYPES(s):
         ffmpeg_formats, format_widgets = get_video_formats()
@@ -264,6 +266,7 @@ class VideoCombine:
                 "audio": ("AUDIO",),
                 "meta_batch": ("VHS_BatchManager",),
                 "vae": ("VAE",),
+                "disk_image_workers": ("INT", {"default": 2, "min": 1, "step": 1, "tooltip": "Number of workers used to read DiskImage frames."}),
             },
             "hidden": ContainsAll({
                 "prompt": "PROMPT",
@@ -296,6 +299,7 @@ class VideoCombine:
         manual_format_widgets=None,
         meta_batch=None,
         vae=None,
+        disk_image_workers=2,
         **kwargs
     ):
         if latents is not None:
@@ -333,8 +337,17 @@ class VideoCombine:
             while len(first_image.shape) > 3:
                 first_image = first_image[0]
         else:
-            first_image = images[0]
-            images = iter(images)
+            try:
+                from vtsUtils import DiskImage
+            except ImportError:
+                DiskImage = ()
+            if isinstance(images, DiskImage):
+                images = images.iter_with_prefetch(prefetch_count=disk_image_workers)
+                first_image = next(images)
+                images = itertools.chain([first_image], images)
+            else:
+                first_image = images[0]
+                images = iter(images)
         # get output information
         output_dir = (
             folder_paths.get_output_directory()

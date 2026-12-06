@@ -2041,6 +2041,11 @@ app.registerExtension({
                 });
             });
         } else if (nodeData?.name == "VHS_VideoCombine") {
+            chainCallback(nodeType.prototype, "onNodeCreated", function() {
+                // Comfy defaults INT widgets without a declared maximum to 2048.
+                const workers = this.widgets?.find((widget) => widget.name === "disk_image_workers")
+                if (workers?.options) workers.options.max = Infinity
+            });
             addDateFormatting(nodeType, "filename_prefix");
             chainCallback(nodeType.prototype, "onExecuted", function(message) {
                 if (message?.gifs) {
