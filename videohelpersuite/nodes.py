@@ -1418,6 +1418,17 @@ class BatchManager:
         return (self,)
 
 
+def _video_info_identity(video_info):
+    return tuple(video_info.get(key, "") for key in ("video_path", "video_name", "video_full_name"))
+
+
+def _video_info_megapixels(video_info, prefix):
+    key = f"{prefix}_megapixels"
+    if key in video_info:
+        return video_info[key]
+    return video_info[f"{prefix}_width"] * video_info[f"{prefix}_height"] / 1_000_000
+
+
 class VideoInfo:
     @classmethod
     def INPUT_TYPES(s):
@@ -1429,7 +1440,8 @@ class VideoInfo:
 
     CATEGORY = "Video Helper Suite 🎥🅥🅗🅢"
 
-    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT", "FLOAT","INT", "FLOAT", "INT", "INT")
+    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT", "FLOAT","INT", "FLOAT", "INT", "INT",
+                    "STRING", "STRING", "STRING", "FLOAT", "FLOAT")
     RETURN_NAMES = (
         "source_fps🟨",
         "source_frame_count🟨",
@@ -1441,6 +1453,7 @@ class VideoInfo:
         "loaded_duration🟦",
         "loaded_width🟦",
         "loaded_height🟦",
+        "video_path", "video_name", "video_full_name", "source_megapixels", "loaded_megapixels",
     )
     FUNCTION = "get_video_info"
 
@@ -1454,7 +1467,8 @@ class VideoInfo:
             source_info.append(video_info[f"source_{key}"])
             loaded_info.append(video_info[f"loaded_{key}"])
 
-        return (*source_info, *loaded_info)
+        return (*source_info, *loaded_info, *_video_info_identity(video_info),
+                _video_info_megapixels(video_info, "source"), _video_info_megapixels(video_info, "loaded"))
 
 
 class VideoInfoSource:
@@ -1468,13 +1482,14 @@ class VideoInfoSource:
 
     CATEGORY = "Video Helper Suite 🎥🅥🅗🅢"
 
-    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT",)
+    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT", "STRING", "STRING", "STRING", "FLOAT")
     RETURN_NAMES = (
         "fps🟨",
         "frame_count🟨",
         "duration🟨",
         "width🟨",
         "height🟨",
+        "video_path", "video_name", "video_full_name", "source_megapixels",
     )
     FUNCTION = "get_video_info"
 
@@ -1486,7 +1501,7 @@ class VideoInfoSource:
         for key in keys:
             source_info.append(video_info[f"source_{key}"])
 
-        return (*source_info,)
+        return (*source_info, *_video_info_identity(video_info), _video_info_megapixels(video_info, "source"))
 
 
 class VideoInfoLoaded:
@@ -1500,13 +1515,14 @@ class VideoInfoLoaded:
 
     CATEGORY = "Video Helper Suite 🎥🅥🅗🅢"
 
-    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT",)
+    RETURN_TYPES = ("FLOAT","INT", "FLOAT", "INT", "INT", "FLOAT")
     RETURN_NAMES = (
         "fps🟦",
         "frame_count🟦",
         "duration🟦",
         "width🟦",
         "height🟦",
+        "loaded_megapixels",
     )
     FUNCTION = "get_video_info"
 
@@ -1518,7 +1534,7 @@ class VideoInfoLoaded:
         for key in keys:
             loaded_info.append(video_info[f"loaded_{key}"])
 
-        return (*loaded_info,)
+        return (*loaded_info, _video_info_megapixels(video_info, "loaded"))
 
 class SelectFilename:
     @classmethod

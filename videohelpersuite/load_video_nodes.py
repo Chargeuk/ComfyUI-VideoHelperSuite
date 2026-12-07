@@ -8,6 +8,7 @@ import psutil
 import subprocess
 import re
 import time
+from urllib.parse import unquote, urlsplit
 
 import folder_paths
 from comfy.utils import common_upscale, ProgressBar
@@ -415,13 +416,28 @@ def resized_cv_frame_gen(custom_width, custom_height, downscale_ratio, **kwargs)
         yield (*info, info[0], info[1], False)
     yield from gen
 
+def _video_identity(source, resolved):
+    """Keep the supplied source while choosing a useful basename for URLs."""
+    clean_source = strip_path(source)
+    if is_url(clean_source):
+        basename = unquote(urlsplit(clean_source).path.rsplit('/', 1)[-1])
+        # Downloaded files provide a useful name when a URL ends in a route, not a file.
+        if not os.path.splitext(basename)[1] and resolved != clean_source:
+            basename = os.path.basename(resolved.replace('\\', '/'))
+    else:
+        basename = os.path.basename(clean_source.replace('\\', '/'))
+    return source, os.path.splitext(basename)[0], basename
+
+
 def load_video(meta_batch=None, unique_id=None, memory_limit_mb=None, vae=None,
-               generator=resized_cv_frame_gen, format='None',  **kwargs):
+               generator=resized_cv_frame_gen, format='None', video_source=None, **kwargs):
     if 'force_size' in kwargs:
         kwargs.pop('force_size')
         logger.warn("force_size has been removed. Did you reload the webpage after updating?")
     format = get_format(format)
     kwargs['video'] = strip_path(kwargs['video'])
+    video_path, video_name, video_full_name = _video_identity(
+        kwargs['video'] if video_source is None else video_source, kwargs['video'])
     if vae is not None:
         downscale_ratio = getattr(vae, "downscale_ratio", 8)
     else:
@@ -515,6 +531,11 @@ def load_video(meta_batch=None, unique_id=None, memory_limit_mb=None, vae=None,
         "loaded_duration": len(images) * target_frame_time,
         "loaded_width": new_width,
         "loaded_height": new_height,
+        "video_path": video_path,
+        "video_name": video_name,
+        "video_full_name": video_full_name,
+        "source_megapixels": width * height / 1_000_000,
+        "loaded_megapixels": new_width * new_height / 1_000_000,
     }
     if vae is None:
         return (images, len(images), audio, video_info)
@@ -656,6 +677,7 @@ class LoadVideoPath:
     def load_video(self, **kwargs):
         if kwargs['video'] is None or validate_path(kwargs['video']) != True:
             raise Exception("video is not a valid path: " + kwargs['video'])
+        kwargs['video_source'] = kwargs['video']
         if is_url(kwargs['video']):
             kwargs['video'] = try_download_video(kwargs['video']) or kwargs['video']
         return load_video(**kwargs)
@@ -757,6 +779,7 @@ class LoadVideoFFmpegPath:
     def load_video(self, **kwargs):
         if kwargs['video'] is None or validate_path(kwargs['video']) != True:
             raise Exception("video is not a valid path: " + kwargs['video'])
+        kwargs['video_source'] = kwargs['video']
         if is_url(kwargs['video']):
             kwargs['video'] = try_download_video(kwargs['video']) or kwargs['video']
         image, _, audio, video_info =  load_video(**kwargs, generator=ffmpeg_frame_generator)
